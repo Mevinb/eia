@@ -266,3 +266,54 @@ fn adaptive_cli_info_and_metrics_expose_state() {
     assert!(metrics.contains("eia_active_policy_switches_total 0\n"));
     assert!(metrics.contains("eia_adaptive_gdsf_f1_window_cost_micro_usd 0\n"));
 }
+
+fn play_gain_window(s: &mut ServerState<AdaptivePolicy>, start: usize, now: Instant) {
+    for i in start..start + 20 {
+        if i % 5 == 0 {
+            read_fill(s, "expensive", 100, now);
+        } else {
+            read_fill(s, &format!("cheap:{}", i % 9), 10, now);
+        }
+    }
+}
+
+fn assert_adaptive_window(
+    state: &ServerState<AdaptivePolicy>,
+    active: PolicyKind,
+    switches: u64,
+    expected_gdsf_cost: u128,
+) {
+    let controller = state.adaptive().unwrap();
+    assert_eq!(controller.last_production_window_cost(), 560);
+    assert_eq!(
+        controller.last_window_costs()[PolicyKind::Gdsf.index()],
+        expected_gdsf_cost,
+    );
+    assert_eq!(state.cache().policy().kind(), active);
+    assert_eq!(controller.switches(), switches);
+}
+
+#[test]
+fn gain_threshold_distinguishes_adjacent_basis_points() {
+    let now = Instant::now();
+    // Saving 300 of 560 micro-USD is between 5357 and 5358 basis points.
+    let mut below_threshold = state(20, 0, 5358);
+    play_gain_window(&mut below_threshold, 0, now);
+    assert_adaptive_window(&below_threshold, PolicyKind::Lru, 0, 260);
+
+    let mut meets_threshold = state(20, 0, 5357);
+    play_gain_window(&mut meets_threshold, 0, now);
+    assert_adaptive_window(&meets_threshold, PolicyKind::Gdsf, 1, 260);
+}
+
+#[test]
+fn qualifying_gain_waits_until_the_cooldown_boundary() {
+    let now = Instant::now();
+    let mut s = state(20, 40, 5000);
+    play_gain_window(&mut s, 0, now);
+    // The first full window already saves more than 5000 basis points.
+    assert_adaptive_window(&s, PolicyKind::Lru, 0, 260);
+
+    play_gain_window(&mut s, 20, now);
+    assert_adaptive_window(&s, PolicyKind::Gdsf, 1, 160);
+}
