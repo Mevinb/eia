@@ -20,6 +20,7 @@ pub struct ShadowLru {
     order: BTreeSet<(u128, Bytes)>,
     bytes_used: usize,
     metadata_bytes: usize,
+    expiring: usize,
     next_seq: u128,
 }
 
@@ -31,6 +32,7 @@ impl ShadowLru {
             order: BTreeSet::new(),
             bytes_used: 0,
             metadata_bytes: 0,
+            expiring: 0,
             next_seq: 0,
         }
     }
@@ -61,6 +63,7 @@ impl ShadowLru {
         if let Some((key, entry)) = self.entries.remove_entry(key) {
             self.order.remove(&(entry.seq, key.clone()));
             self.bytes_used -= entry.size;
+            self.expiring -= usize::from(entry.expires_at.is_some());
             self.metadata_bytes -= key.len().saturating_add(SHADOW_METADATA_OVERHEAD);
             true
         } else {
@@ -99,12 +102,26 @@ impl ShadowLru {
         expires_at: Option<Instant>,
         now: Instant,
     ) -> Result<Vec<Bytes>, AdmissionError> {
+        let size = entry_size(&key, value);
+        self.insert_sized(key, size, expires_at, now)
+    }
+
+    /// Reuse the production entry's accounted size for simulated fills.
+    pub(crate) fn insert_sized(
+        &mut self,
+        key: Bytes,
+        size: usize,
+        expires_at: Option<Instant>,
+        now: Instant,
+    ) -> Result<Vec<Bytes>, AdmissionError> {
         if self.config.max_entries == 0 {
             return Err(AdmissionError::NoEntryCapacity);
         }
-        let size = entry_size(&key, value);
         if size > self.config.max_bytes {
             return Err(AdmissionError::Oversized);
+        }
+        if expires_at.is_some_and(|deadline| deadline <= now) {
+            return Err(AdmissionError::AlreadyExpired);
         }
         self.sweep_expired(now);
         self.remove(&key);
@@ -118,6 +135,7 @@ impl ShadowLru {
         }
         let seq = self.seq();
         self.bytes_used += size;
+        self.expiring += usize::from(expires_at.is_some());
         self.metadata_bytes = self
             .metadata_bytes
             .saturating_add(key.len().saturating_add(SHADOW_METADATA_OVERHEAD));
@@ -137,13 +155,20 @@ impl ShadowLru {
             return false;
         }
         if let Some(entry) = self.entries.get_mut(key) {
-            entry.expires_at = Some(expires_at);
+            if entry.expires_at.replace(expires_at).is_none() {
+                self.expiring += 1;
+            }
             true
         } else {
             false
         }
     }
     pub fn sweep_expired(&mut self, now: Instant) -> usize {
+        // A production hit may need to fill the shadow. Avoid scanning the
+        // entire map on this read path when no entry has a TTL.
+        if self.expiring == 0 {
+            return 0;
+        }
         let keys: Vec<_> = self
             .entries
             .iter()
@@ -161,5 +186,6 @@ impl ShadowLru {
         self.order.clear();
         self.bytes_used = 0;
         self.metadata_bytes = 0;
+        self.expiring = 0;
     }
 }
