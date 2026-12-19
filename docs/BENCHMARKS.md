@@ -1,5 +1,84 @@
 # EIA benchmarks
 
+## Independent fill replay · 2026-12-19
+
+These measurements use the corrected simulator on x86-64 Linux with Rust 1.98.1. Replay the fixed-seed inputs from the repository root.
+
+```sh
+cargo bench --locked --bench workloads
+cargo bench --locked --bench workloads -- --large
+cargo bench --locked --bench workloads -- --realistic
+cargo test --locked --test bench_replay --test policy_replay
+```
+
+Each policy fills its own misses. The CSV now appends `shadow_lru_hits`, `shadow_lru_misses`, `shadow_lru_cost_micro_usd` and `eviction_savings_micro_usd`. These fields are empty for direct-cache variants. A negative value means production cost more than LRU. Across all three modes, the full-state rows matched standalone LRU for shadow hits, misses and cost, including all three phase deltas.
+
+| Trace | Production | Shadow hits / misses | Production µUSD | Shadow and standalone LRU µUSD | Savings µUSD |
+|---|---|---:|---:|---:|---:|
+| expensive_llm | GDSF-f1+Shadow | 4,969 / 15,031 | 1,148,750 | 95,606,600 | 94,457,850 |
+| shifting_hot_set | GDSF-f1+Shadow | 16,761 / 3,239 | 365,200 | 323,900 | -41,300 |
+| llm_mixed_100k | Adaptive | 73,683 / 26,317 | 79,929,400 | 192,145,150 | 112,215,750 |
+| shifting_uniform_100k | Adaptive | 78,777 / 21,223 | 2,166,300 | 2,122,300 | -44,000 |
+| phase_change_150k | Adaptive | 115,350 / 34,650 | 50,209,350 | 103,810,250 | 53,600,900 |
+| phase_shift_first | Adaptive | 39,358 / 10,642 | 1,069,700 | 1,064,200 | -5,500 |
+| phase_llm_middle | Adaptive | 36,624 / 13,376 | 47,917,850 | 101,682,850 | 53,765,000 |
+| phase_shift_final | Adaptive | 39,368 / 10,632 | 1,221,800 | 1,063,200 | -158,600 |
+| size_cost_100k | Adaptive | 9,979 / 90,021 | 405,659,533 | 448,965,129 | 43,305,596 |
+
+On the 20,000-read shifting trace, the old simulator priced some misses repeatedly and reported +795,200 µUSD. Filling simulated misses yields −41,300 µUSD, the same result as subtracting direct GDSF-f1 cost from direct LRU cost. Both 20,000-read runs ended with 1,119 logical bytes of Shadow metadata.
+
+### Larger-capacity runs with corrected candidates
+
+Each variant receives the same synthetic trace with 1,000 entries and a 4 MiB logical limit. The shifting generator selects the hot region with probability 85%. Its fallback can also hit that region. The 150k trace runs three uninterrupted 50k phases. Phase rows show deltas for counts and costs, with policy and metadata at the phase end.
+
+Five consecutive release runs produced identical counts, costs and switch decisions. Time columns use the median and range of the five elapsed times, excluding trace generation. Direct-cache timings omit the simulation and accounting work included in Adaptive. All costs are estimates. No external computation or network time was measured.
+
+| Workload | Policy | Hits / misses | Cost µUSD | Evictions | Logical bytes | Shadow / adaptive bytes | Switches | End policy | Median ms [min, max] |
+|---|---|---:|---:|---:|---:|---:|---:|---|---:|
+| llm_mixed_100k | LRU | 73,683 / 26,317 | 192,145,150 | 25,317 | 199,411 | 0 / 0 | 0 | LRU | 56.20 [55.22, 59.50] |
+| llm_mixed_100k | LFU | 77,817 / 22,183 | 88,841,650 | 21,183 | 199,200 | 0 / 0 | 0 | LFU | 46.13 [44.60, 70.74] |
+| llm_mixed_100k | GDSF-f1 | 72,203 / 27,797 | 78,183,300 | 26,797 | 200,093 | 0 / 0 | 0 | GDSF-f1 | 54.65 [53.85, 56.35] |
+| llm_mixed_100k | GDSF-f0 | 77,825 / 22,175 | 88,841,250 | 21,175 | 199,196 | 0 / 0 | 0 | GDSF-f0 | 46.73 [44.95, 49.52] |
+| llm_mixed_100k | Adaptive | 72,246 / 27,754 | 79,929,400 | 26,754 | 200,091 | 71,411 / 286,704 | 1 | GDSF-f1 | 199.10 [190.55, 244.32] |
+| shifting_uniform_100k | LRU | 78,777 / 21,223 | 2,122,300 | 20,223 | 201,901 | 0 / 0 | 0 | LRU | 49.45 [47.92, 52.77] |
+| shifting_uniform_100k | LFU | 19,112 / 80,888 | 8,088,800 | 79,888 | 200,958 | 0 / 0 | 0 | LFU | 91.63 [86.57, 96.50] |
+| shifting_uniform_100k | GDSF-f1 | 70,782 / 29,218 | 2,921,800 | 28,218 | 201,961 | 0 / 0 | 0 | GDSF-f1 | 60.29 [58.64, 65.30] |
+| shifting_uniform_100k | GDSF-f0 | 20,067 / 79,933 | 7,993,300 | 78,933 | 201,121 | 0 / 0 | 0 | GDSF-f0 | 95.99 [88.30, 129.13] |
+| shifting_uniform_100k | Adaptive | 78,337 / 21,663 | 2,166,300 | 20,663 | 201,901 | 73,901 / 292,820 | 6 | LRU | 196.51 [186.55, 205.52] |
+| phase_change_150k | LRU | 115,350 / 34,650 | 103,810,250 | 33,650 | 201,882 | 0 / 0 | 0 | LRU | 77.40 [74.51, 80.50] |
+| phase_change_150k | LFU | 30,835 / 119,165 | 1,160,168,550 | 118,165 | 200,933 | 0 / 0 | 0 | LFU | 138.59 [126.42, 157.55] |
+| phase_change_150k | GDSF-f1 | 85,078 / 64,922 | 51,715,450 | 63,922 | 200,465 | 0 / 0 | 0 | GDSF-f1 | 108.20 [104.05, 114.15] |
+| phase_change_150k | GDSF-f0 | 42,176 / 107,824 | 599,459,350 | 106,824 | 200,926 | 0 / 0 | 0 | GDSF-f0 | 130.05 [122.16, 140.68] |
+| phase_change_150k | Adaptive | 114,085 / 35,915 | 50,209,350 | 34,915 | 201,882 | 73,882 / 291,280 | 6 | LRU | 292.79 [281.31, 303.43] |
+| size_cost_100k | LRU | 9,979 / 90,021 | 448,965,129 | 89,021 | 1,046,366 | 0 / 0 | 0 | LRU | 125.24 [120.53, 129.66] |
+| size_cost_100k | LFU | 9,955 / 90,045 | 449,065,143 | 89,045 | 1,129,025 | 0 / 0 | 0 | LFU | 115.79 [112.93, 121.14] |
+| size_cost_100k | GDSF-f1 | 9,901 / 90,099 | 404,669,637 | 89,099 | 179,581 | 0 / 0 | 0 | GDSF-f1 | 125.12 [120.97, 131.03] |
+| size_cost_100k | GDSF-f0 | 9,957 / 90,043 | 448,875,160 | 89,043 | 1,116,929 | 0 / 0 | 0 | GDSF-f0 | 116.50 [109.94, 117.22] |
+| size_cost_100k | Adaptive | 9,906 / 90,094 | 405,659,533 | 89,094 | 171,519 | 72,894 / 290,780 | 1 | GDSF-f1 | 310.29 [306.29, 334.87] |
+| phase_shift_first | LRU | 39,358 / 10,642 | 1,064,200 | 9,642 | 201,868 | 0 / 0 | 0 | LRU | 23.84 [23.19, 25.13] |
+| phase_shift_first | LFU | 9,046 / 40,954 | 4,095,400 | 39,954 | 200,958 | 0 / 0 | 0 | LFU | 46.40 [42.72, 57.35] |
+| phase_shift_first | GDSF-f1 | 35,549 / 14,451 | 1,445,100 | 13,451 | 201,949 | 0 / 0 | 0 | GDSF-f1 | 29.72 [28.09, 31.30] |
+| phase_shift_first | GDSF-f0 | 10,045 / 39,955 | 3,995,500 | 38,955 | 201,127 | 0 / 0 | 0 | GDSF-f0 | 46.49 [43.03, 49.82] |
+| phase_shift_first | Adaptive | 39,303 / 10,697 | 1,069,700 | 9,697 | 201,868 | 73,868 / 292,775 | 2 | LRU | 93.47 [90.44, 101.71] |
+| phase_llm_middle | LRU | 36,624 / 13,376 | 101,682,850 | 13,376 | 199,382 | 0 / 0 | 0 | LRU | 28.97 [27.66, 29.49] |
+| phase_llm_middle | LFU | 11,764 / 38,236 | 1,152,075,650 | 38,236 | 200,931 | 0 / 0 | 0 | LFU | 45.11 [40.98, 48.56] |
+| phase_llm_middle | GDSF-f1 | 36,081 / 13,919 | 46,615,150 | 13,919 | 200,008 | 0 / 0 | 0 | GDSF-f1 | 28.60 [26.99, 29.67] |
+| phase_llm_middle | GDSF-f0 | 23,048 / 26,952 | 591,372,150 | 26,952 | 200,843 | 0 / 0 | 0 | GDSF-f0 | 35.19 [33.13, 37.96] |
+| phase_llm_middle | Adaptive | 37,000 / 13,000 | 47,917,850 | 13,000 | 199,978 | 71,382 / 288,321 | 1 | GDSF-f1 | 98.97 [95.32, 100.73] |
+| phase_shift_final | LRU | 39,368 / 10,632 | 1,063,200 | 10,632 | 201,882 | 0 / 0 | 0 | LRU | 24.96 [23.66, 26.07] |
+| phase_shift_final | LFU | 10,025 / 39,975 | 3,997,500 | 39,975 | 200,933 | 0 / 0 | 0 | LFU | 46.98 [42.72, 51.65] |
+| phase_shift_final | GDSF-f1 | 13,448 / 36,552 | 3,655,200 | 36,552 | 200,465 | 0 / 0 | 0 | GDSF-f1 | 50.63 [48.97, 53.18] |
+| phase_shift_final | GDSF-f0 | 9,083 / 40,917 | 4,091,700 | 40,917 | 200,926 | 0 / 0 | 0 | GDSF-f0 | 47.88 [46.00, 52.90] |
+| phase_shift_final | Adaptive | 37,782 / 12,218 | 1,221,800 | 12,218 | 201,882 | 73,882 / 291,280 | 3 | LRU | 100.36 [95.54, 101.96] |
+
+Accurate candidate histories changed the controller's choices. Compared with the earlier run below, the standalone shifting trace went from two switches to six and cost rose from 2,127,800 to 2,166,300 µUSD. The three-phase run went from four switches to six and cost rose from 50,162,650 to 50,209,350 µUSD. Correcting past estimates cannot guarantee the best policy for future requests.
+
+---
+
+## Historical results before independent fills · 2026-12-17
+
+The remaining tables preserve the earlier implementation's measurements, including the original Criterion results. Use the tables above for current adaptive decisions and Shadow estimates.
+
 These are executed measurements from 2026-12-17 (UTC) on Linux 7.2.15+kali-amd64, x86_64, 12th Gen Intel Core i3-1215U (8 logical CPUs), 7.5 GiB RAM, `rustc 1.100.1`. Timings vary with system load.
 
 ## Reproduce
@@ -189,7 +268,7 @@ Each phase row is a delta from the same uninterrupted 150,000-operation run; mem
 
 The adaptive controller switched to GDSF-f1 in the mixed-cost middle phase and back to LRU in the final shifting phase. Its total phase-change estimated cost (50,162,650 µUSD) was lower than static GDSF-f1 (51,715,450 µUSD) and LRU (103,810,250 µUSD), but it did **not** match an oracle's best policy in every phase. In the final shifting phase it incurred 1,175,100 µUSD versus static LRU's 1,063,200 µUSD (10.5% more). On the standalone LLM run it incurred 79,929,400 µUSD versus static GDSF-f1's 78,183,300 µUSD (2.2% more). On the standalone shifting run it incurred 2,127,800 µUSD versus LRU's 2,122,300 µUSD (0.26% more). The standalone size/cost run likewise favored GDSF-f1 (404,669,637 µUSD) over Adaptive (405,659,533 µUSD).
 
-The adaptive path also costs CPU and metadata. The single-run table above recorded 253.98 ms versus 63.21 ms for direct GDSF-f1 on LLM; 277.77 ms versus 51.69 ms for direct LRU on shifting; and 882.62 ms versus 98.91 ms for direct LRU on phase change. The last figure was high relative to the five-run check below. The timings include Shadow LRU and all `ServerState` accounting, as well as the three candidate indexes and controller. Adaptive held roughly 72–74 KiB of standard Shadow LRU metadata plus 288–294 KiB of **separate, additive** candidate metadata in these end snapshots. Combined, those estimates were 8.55–8.76% of a 4 MiB logical budget, outside production's capacity accounting. They are not allocator RSS. No network or external recomputation was measured.
+The adaptive path also costs CPU and metadata. The single-run table above recorded 253.98 ms versus 63.21 ms for direct GDSF-f1 on LLM; 277.77 ms versus 51.69 ms for direct LRU on shifting; and 882.62 ms versus 98.91 ms for direct LRU on phase change. The last figure was high relative to the five-run check below. The timings include Shadow LRU and all `ServerState` accounting, as well as the three candidate indexes and controller. Adaptive held roughly 69.9–72.2 KiB of standard Shadow LRU metadata plus 280.3–286.8 KiB of **separate, additive** candidate metadata in these end snapshots. Combined, those estimates were 8.55–8.76% of a 4 MiB logical budget, outside production's capacity accounting. They are not allocator RSS. No network or external recomputation was measured.
 
 ### Five-run release timing check
 
