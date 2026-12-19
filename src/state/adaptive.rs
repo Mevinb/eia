@@ -1,3 +1,4 @@
+use super::PendingReads;
 use crate::engine::{CacheConfig, Entry, EvictionPolicy, PolicyKind, entry_size};
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -21,7 +22,7 @@ struct Candidate {
     bytes: usize,
     seq: u128,
     policy: Box<dyn EvictionPolicy + Send>,
-    has_expiry: bool,
+    expiring: usize,
 }
 
 impl Candidate {
@@ -32,7 +33,7 @@ impl Candidate {
             bytes: 0,
             seq: 0,
             policy: kind.new_policy(),
-            has_expiry: false,
+            expiring: 0,
         }
     }
     fn synthetic(entry: &MetaEntry) -> Entry {
@@ -55,9 +56,13 @@ impl Candidate {
         if let Some(entry) = self.entries.remove(key) {
             self.policy.remove(key);
             self.bytes -= entry.size;
+            self.expiring -= usize::from(entry.expires_at.is_some());
         }
     }
     fn sweep(&mut self, now: Instant) {
+        if self.expiring == 0 {
+            return;
+        }
         let expired: Vec<_> = self
             .entries
             .iter()
@@ -68,7 +73,7 @@ impl Candidate {
             self.remove(&key);
         }
     }
-    fn access(&mut self, key: &[u8], now: Instant) -> bool {
+    fn expire_key(&mut self, key: &[u8], now: Instant) {
         if self
             .entries
             .get(key)
@@ -76,6 +81,9 @@ impl Candidate {
         {
             self.remove(key);
         }
+    }
+    fn access(&mut self, key: &[u8], now: Instant) -> bool {
+        self.expire_key(key, now);
         if let Some(entry) = self.entries.get_mut(key) {
             self.seq = self.seq.saturating_add(1);
             entry.seq = self.seq;
@@ -89,18 +97,18 @@ impl Candidate {
     fn insert(
         &mut self,
         key: Bytes,
-        value: &[u8],
+        size: usize,
         cost: u64,
         expires_at: Option<Instant>,
         now: Instant,
     ) {
-        let size = entry_size(&key, value);
-        if self.config.max_entries == 0 || size > self.config.max_bytes {
+        if self.config.max_entries == 0
+            || size > self.config.max_bytes
+            || expires_at.is_some_and(|at| at <= now)
+        {
             return;
         }
-        if self.has_expiry {
-            self.sweep(now);
-        }
+        self.sweep(now);
         self.remove(&key);
         while self.entries.len() >= self.config.max_entries
             || self.bytes > self.config.max_bytes - size
@@ -120,22 +128,23 @@ impl Candidate {
             freq: 1,
             seq: self.seq,
         };
-        self.has_expiry |= expires_at.is_some();
+        self.expiring += usize::from(expires_at.is_some());
         self.policy.upsert(&Self::synthetic(&entry));
         self.bytes += size;
         self.entries.insert(key, entry);
     }
     fn set_expiration(&mut self, key: &[u8], deadline: Instant) {
-        if let Some(entry) = self.entries.get_mut(key) {
-            entry.expires_at = Some(deadline);
-            self.has_expiry = true;
+        if let Some(entry) = self.entries.get_mut(key)
+            && entry.expires_at.replace(deadline).is_none()
+        {
+            self.expiring += 1;
         }
     }
     fn clear(&mut self) {
         self.entries.clear();
         self.bytes = 0;
         self.policy.clear();
-        self.has_expiry = false;
+        self.expiring = 0;
     }
     fn metadata_bytes(&self) -> usize {
         self.entries
@@ -145,19 +154,10 @@ impl Candidate {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Pending {
-    hits: [bool; 3],
-    expires_at: Instant,
-    seq: u128,
-}
-
 /// Shadow candidates record known recomputation costs only. They never own value bytes.
 pub struct AdaptiveController {
     candidates: [Candidate; 3],
-    pending: HashMap<Bytes, Pending>,
-    pending_limit: usize,
-    pending_seq: u128,
+    pending: PendingReads<[bool; 3]>,
     window_costs: [u128; 3],
     production_window_cost: u128,
     last_production_window_cost: u128,
@@ -177,9 +177,7 @@ impl AdaptiveController {
     pub fn new(config: CacheConfig, window: u64, cooldown: u64, min_gain_bps: u16) -> Self {
         Self {
             candidates: PolicyKind::ALL.map(|kind| Candidate::new(config, kind)),
-            pending: HashMap::new(),
-            pending_limit: config.max_entries.max(1),
-            pending_seq: 0,
+            pending: PendingReads::new(config.max_entries),
             window_costs: [0; 3],
             production_window_cost: 0,
             last_production_window_cost: 0,
@@ -195,6 +193,22 @@ impl AdaptiveController {
             last_reason_code: "initial_lru",
         }
     }
+    fn observe(&mut self, key: &[u8], now: Instant) -> [bool; 3] {
+        self.window_ops = self.window_ops.saturating_add(1);
+        self.total_ops = self.total_ops.saturating_add(1);
+        std::array::from_fn(|i| self.candidates[i].access(key, now))
+    }
+
+    fn charge_misses(&mut self, hits: [bool; 3], cost: u64) {
+        for (total, hit) in self.window_costs.iter_mut().zip(hits) {
+            if !hit {
+                *total = total.saturating_add(cost as u128);
+            }
+        }
+    }
+
+    /// Observe an access when only the cost is available. ServerState uses
+    /// record_hit with the full entry to simulate the load on candidate misses.
     pub fn record_read(
         &mut self,
         key: Bytes,
@@ -202,49 +216,85 @@ impl AdaptiveController {
         now: Instant,
         expires_at: Instant,
     ) {
-        let hits = std::array::from_fn(|index| self.candidates[index].access(&key, now));
-        self.window_ops = self.window_ops.saturating_add(1);
-        self.total_ops = self.total_ops.saturating_add(1);
         if let Some(cost) = production_cost {
-            for (index, hit) in hits.into_iter().enumerate() {
-                if !hit {
-                    self.window_costs[index] =
-                        self.window_costs[index].saturating_add(cost as u128);
-                }
-            }
+            let hits = self.observe(&key, now);
+            self.charge_misses(hits, cost);
         } else {
-            self.pending_seq = self.pending_seq.saturating_add(1);
-            if !self.pending.contains_key(&key)
-                && self.pending.len() >= self.pending_limit
-                && let Some(oldest) = self
-                    .pending
-                    .iter()
-                    .min_by_key(|(_, p)| p.seq)
-                    .map(|(k, _)| k.clone())
-            {
-                self.pending.remove(&oldest);
-            }
-            self.pending.insert(
-                key,
-                Pending {
-                    hits,
-                    expires_at,
-                    seq: self.pending_seq,
-                },
-            );
+            self.record_miss(key, now, expires_at, false);
         }
     }
-    pub fn charge_fill(&mut self, key: &[u8], cost: u64, now: Instant) {
-        if let Some(pending) = self.pending.remove(key).filter(|p| now < p.expires_at) {
+
+    /// Observe a live production hit and load metadata into candidates that missed.
+    pub fn record_hit(&mut self, entry: &Entry, now: Instant) {
+        let hits = self.observe(&entry.key, now);
+        self.charge_misses(hits, entry.cost.micro_usd);
+        self.fill_misses(
+            &entry.key,
+            entry.accounted_size_bytes,
+            entry.cost.micro_usd,
+            entry.expires_at,
+            now,
+            hits,
+        );
+    }
+
+    pub(super) fn record_miss(
+        &mut self,
+        key: Bytes,
+        now: Instant,
+        deadline: Instant,
+        leased: bool,
+    ) {
+        let hits = self.observe(&key, now);
+        self.pending.insert(key, hits, now, deadline, leased);
+    }
+
+    fn resolve_fill(&mut self, key: &[u8], cost: u64, now: Instant) -> [bool; 3] {
+        if let Some(hits) = self.pending.take_live(key, now) {
             self.production_window_cost = self.production_window_cost.saturating_add(cost as u128);
-            for (index, hit) in pending.hits.into_iter().enumerate() {
-                if !hit {
-                    self.window_costs[index] =
-                        self.window_costs[index].saturating_add(cost as u128);
-                }
+            self.charge_misses(hits, cost);
+            hits
+        } else {
+            // An unconditional write updates every simulator.
+            [false; 3]
+        }
+    }
+
+    /// Account for a fill without changing residency. For replay, use `apply_write` instead.
+    pub fn charge_fill(&mut self, key: &[u8], cost: u64, now: Instant) {
+        self.resolve_fill(key, cost, now);
+    }
+
+    fn fill_misses(
+        &mut self,
+        key: &Bytes,
+        size: usize,
+        cost: u64,
+        expires_at: Option<Instant>,
+        now: Instant,
+        hits: [bool; 3],
+    ) {
+        for (candidate, hit) in self.candidates.iter_mut().zip(hits) {
+            if !hit {
+                candidate.insert(key.clone(), size, cost, expires_at, now);
             }
         }
     }
+
+    /// Resolve pending costs and update only candidates that needed the fill.
+    /// Without a live observation this is an unconditional overwrite.
+    pub fn apply_write(
+        &mut self,
+        key: Bytes,
+        value: &[u8],
+        cost: u64,
+        expires_at: Option<Instant>,
+        now: Instant,
+    ) {
+        let hits = self.resolve_fill(&key, cost, now);
+        self.fill_misses(&key, entry_size(&key, value), cost, expires_at, now, hits);
+    }
+
     pub fn insert(
         &mut self,
         key: Bytes,
@@ -253,14 +303,20 @@ impl AdaptiveController {
         expires_at: Option<Instant>,
         now: Instant,
     ) {
-        for candidate in &mut self.candidates {
-            candidate.insert(key.clone(), value, cost, expires_at, now);
-        }
+        self.fill_misses(
+            &key,
+            entry_size(&key, value),
+            cost,
+            expires_at,
+            now,
+            [false; 3],
+        );
     }
     pub fn evaluate(&mut self, current: PolicyKind) -> Option<PolicyKind> {
         if self.window_ops < self.window {
             return None;
         }
+        let reads = self.window_ops;
         self.last_window_costs = self.window_costs;
         self.last_production_window_cost = self.production_window_cost;
         self.window_costs = [0; 3];
@@ -296,7 +352,7 @@ impl AdaptiveController {
             best_cost,
             current.name(),
             current_cost,
-            self.window
+            reads
         );
         self.last_reason_code = match (current, best) {
             (PolicyKind::Lru, PolicyKind::Lfu) => "lfu_over_lru",
@@ -316,7 +372,11 @@ impl AdaptiveController {
         self.pending.remove(key);
     }
     pub fn set_expiration(&mut self, key: &[u8], deadline: Instant) {
+        self.set_expiration_at(key, deadline, Instant::now());
+    }
+    pub(super) fn set_expiration_at(&mut self, key: &[u8], deadline: Instant, now: Instant) {
         for c in &mut self.candidates {
+            c.expire_key(key, now);
             c.set_expiration(key, deadline);
         }
     }
@@ -324,7 +384,7 @@ impl AdaptiveController {
         for c in &mut self.candidates {
             c.sweep(now);
         }
-        self.pending.retain(|_, p| now < p.expires_at);
+        self.pending.sweep(now);
     }
     pub fn clear(&mut self) {
         for c in &mut self.candidates {

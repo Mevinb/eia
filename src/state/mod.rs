@@ -5,10 +5,11 @@ use crate::engine::{AdmissionError, Cache, CacheConfig, Entry, EvictionPolicy, P
 use crate::lease::{LeaseCoordinator, LeaseError, LeaseGrant, LeaseStatus};
 use crate::shadow::ShadowLru;
 mod adaptive;
+mod pending;
 pub use adaptive::AdaptiveController;
+use pending::PendingReads;
 mod sweeper;
 use bytes::Bytes;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 pub use sweeper::{SweepWorker, start_sweeper};
@@ -67,13 +68,6 @@ pub enum AcquireResult {
     Wait { retry_ms: u64 },
 }
 
-#[derive(Debug, Clone, Copy)]
-struct PendingMiss {
-    shadow_hit: bool,
-    expires_at: Instant,
-    seq: u128,
-}
-
 pub struct ServerState<P: EvictionPolicy> {
     config: StateConfig,
     cache: Cache<P>,
@@ -81,8 +75,7 @@ pub struct ServerState<P: EvictionPolicy> {
     classes: CostClasses,
     leases: LeaseCoordinator,
     stats: CostStats,
-    pending: HashMap<Bytes, PendingMiss>,
-    next_pending_seq: u128,
+    pending: PendingReads<bool>,
     adaptive: Option<AdaptiveController>,
 }
 
@@ -103,8 +96,7 @@ impl<P: EvictionPolicy> ServerState<P> {
             classes: CostClasses::new(),
             leases,
             stats: CostStats::default(),
-            pending: HashMap::new(),
-            next_pending_seq: 0,
+            pending: PendingReads::new(config.cache.max_entries),
             adaptive,
         }
     }
@@ -163,96 +155,66 @@ impl<P: EvictionPolicy> ServerState<P> {
         self.classes.set(name, micro_usd)
     }
 
-    fn pending_expiry(&self, now: Instant, lease_expiry: Option<Instant>) -> Instant {
-        lease_expiry.unwrap_or_else(|| now.checked_add(self.config.pending_miss_ttl).unwrap_or(now))
-    }
-    fn add_pending(&mut self, key: Bytes, shadow_hit: bool, expires_at: Instant) {
-        self.next_pending_seq = self.next_pending_seq.saturating_add(1);
-        let seq = self.next_pending_seq;
-        if !self.pending.contains_key(&key)
-            && self.pending.len() >= self.config.cache.max_entries.max(1)
-            && let Some(oldest) = self
-                .pending
-                .iter()
-                .min_by_key(|(_, p)| p.seq)
-                .map(|(k, _)| k.clone())
-        {
-            self.pending.remove(&oldest);
-        }
-        self.pending.insert(
-            key,
-            PendingMiss {
-                shadow_hit,
-                expires_at,
-                seq,
-            },
-        );
-    }
-    fn record_read(
-        &mut self,
-        key: Bytes,
-        production_cost: Option<u64>,
-        now: Instant,
-        lease_expiry: Option<Instant>,
-    ) {
+    fn record_read(&mut self, key: Bytes, now: Instant, lease_expiry: Option<Instant>) {
         let shadow_hit = self.shadow.access(&key, now);
-        let expiry = self.pending_expiry(now, lease_expiry);
-        if let Some(adaptive) = &mut self.adaptive {
-            adaptive.record_read(key.clone(), production_cost, now, expiry);
+        if shadow_hit {
+            self.stats.shadow_lru_hits = self.stats.shadow_lru_hits.saturating_add(1);
+        } else {
+            self.stats.shadow_lru_misses = self.stats.shadow_lru_misses.saturating_add(1);
         }
-        if let Some(cost) = production_cost {
+        if let Some(entry) = self.cache.peek(&key) {
             self.stats.production_hits = self.stats.production_hits.saturating_add(1);
-            if shadow_hit {
-                self.stats.shadow_lru_hits = self.stats.shadow_lru_hits.saturating_add(1);
-            } else {
-                self.stats.shadow_lru_misses = self.stats.shadow_lru_misses.saturating_add(1);
+            if !shadow_hit {
                 self.stats.shadow_lru_cost_micro_usd = self
                     .stats
                     .shadow_lru_cost_micro_usd
-                    .saturating_add(cost as u128);
+                    .saturating_add(entry.cost.micro_usd as u128);
+                // Production already admitted this live entry under identical limits.
+                self.shadow
+                    .insert_sized(
+                        entry.key.clone(),
+                        entry.accounted_size_bytes,
+                        entry.expires_at,
+                        now,
+                    )
+                    .expect("live production entry fits shadow limits");
             }
+            if let Some(adaptive) = &mut self.adaptive {
+                adaptive.record_hit(entry, now);
+            }
+            self.evaluate_adaptive();
         } else {
             self.stats.production_misses = self.stats.production_misses.saturating_add(1);
-            if shadow_hit {
-                self.stats.shadow_lru_hits = self.stats.shadow_lru_hits.saturating_add(1);
-            } else {
-                self.stats.shadow_lru_misses = self.stats.shadow_lru_misses.saturating_add(1);
+            let deadline = lease_expiry
+                .unwrap_or_else(|| now.checked_add(self.config.pending_miss_ttl).unwrap_or(now));
+            if let Some(adaptive) = &mut self.adaptive {
+                adaptive.record_miss(key.clone(), now, deadline, lease_expiry.is_some());
             }
-            self.add_pending(key, shadow_hit, expiry);
+            self.pending
+                .insert(key, shadow_hit, now, deadline, lease_expiry.is_some());
         }
         self.stats.refresh_savings();
-        if production_cost.is_some() {
-            self.evaluate_adaptive();
-        }
     }
-    fn charge_fill(&mut self, key: &[u8], cost: u64, now: Instant) {
+
+    fn clear_pending(&mut self, key: &[u8]) {
+        self.pending.remove(key);
         if let Some(adaptive) = &mut self.adaptive {
-            adaptive.charge_fill(key, cost, now);
-        }
-        if let Some(pending) = self
-            .pending
-            .remove(key)
-            .filter(|pending| now < pending.expires_at)
-        {
-            self.stats.production_cost_micro_usd = self
-                .stats
-                .production_cost_micro_usd
-                .saturating_add(cost as u128);
-            if !pending.shadow_hit {
-                self.stats.shadow_lru_cost_micro_usd = self
-                    .stats
-                    .shadow_lru_cost_micro_usd
-                    .saturating_add(cost as u128);
-            }
-            self.stats.refresh_savings();
+            adaptive.clear_pending(key);
         }
     }
+
+    fn expire_lease(&mut self, key: &[u8], now: Instant) {
+        if self.leases.sweep_key(key, now) {
+            self.clear_pending(key);
+        }
+    }
+
     pub fn get(&mut self, key: &[u8], now: Instant) -> Option<Bytes> {
         let value = self.cache.get(key, now);
-        let cost = value
-            .as_ref()
-            .map(|_| self.cache.peek(key).expect("cache hit").cost.micro_usd);
-        self.record_read(Bytes::copy_from_slice(key), cost, now, None);
+        if value.is_none() {
+            self.expire_lease(key, now);
+        }
+        self.record_read(Bytes::copy_from_slice(key), now, None);
         value
     }
     fn validate_write(
@@ -292,10 +254,28 @@ impl<P: EvictionPolicy> ServerState<P> {
             },
             now,
         )?;
-        self.shadow.insert(key.clone(), &value, expires_at, now)?;
-        self.charge_fill(&key, resolution.cost.micro_usd, now);
+        let cost = resolution.cost.micro_usd;
+        let shadow_hit = self.pending.take_live(&key, now);
+        if let Some(hit) = shadow_hit {
+            self.stats.production_cost_micro_usd = self
+                .stats
+                .production_cost_micro_usd
+                .saturating_add(cost as u128);
+            if !hit {
+                self.stats.shadow_lru_cost_micro_usd = self
+                    .stats
+                    .shadow_lru_cost_micro_usd
+                    .saturating_add(cost as u128);
+            }
+            self.stats.refresh_savings();
+        }
+        // A simulator that already served the read would skip the production
+        // fill. A write without a pending read still replaces all copies.
+        if shadow_hit != Some(true) {
+            self.shadow.insert(key.clone(), &value, expires_at, now)?;
+        }
         if let Some(adaptive) = &mut self.adaptive {
-            adaptive.insert(key, &value, resolution.cost.micro_usd, expires_at, now);
+            adaptive.apply_write(key, &value, cost, expires_at, now);
         }
         self.evaluate_adaptive();
         Ok(evicted)
@@ -320,19 +300,19 @@ impl<P: EvictionPolicy> ServerState<P> {
         timeout_ms: Option<u64>,
         now: Instant,
     ) -> Result<AcquireResult, StateError> {
-        let expired = self.leases.sweep_key(&key, now);
-        if expired {
-            self.pending.remove(&key);
-            if let Some(adaptive) = &mut self.adaptive {
-                adaptive.clear_pending(&key);
-            }
+        let duration = timeout_ms.unwrap_or(self.config.default_lease_timeout_ms);
+        let deadline = LeaseCoordinator::deadline(now, duration)?;
+        if !(1..=i64::MAX as u64).contains(&self.config.wait_retry_ms) {
+            return Err(LeaseError::InvalidTimeout.into());
         }
+        self.expire_lease(&key, now);
         if let Some(value) = self.cache.get(&key, now) {
-            let cost = self.cache.peek(&key).expect("cache hit").cost.micro_usd;
-            self.record_read(key, Some(cost), now, None);
+            self.record_read(key, now, None);
             return Ok(AcquireResult::Hit(value));
         }
-        let duration = timeout_ms.unwrap_or(self.config.default_lease_timeout_ms);
+        if !self.leases.next_token_fits_resp() && self.leases.live(&key, now).is_none() {
+            return Err(LeaseError::TokenExhausted.into());
+        }
         match self.leases.acquire(key.clone(), now, duration)? {
             LeaseGrant::Wait => {
                 self.stats.coalesced_waits = self.stats.coalesced_waits.saturating_add(1);
@@ -341,8 +321,7 @@ impl<P: EvictionPolicy> ServerState<P> {
                 })
             }
             LeaseGrant::Lease { token, expires_ms } => {
-                let expiry = self.leases.active(&key, now).expect("new lease").expires_at;
-                self.record_read(key, None, now, Some(expiry));
+                self.record_read(key, now, Some(deadline));
                 Ok(AcquireResult::Lease { token, expires_ms })
             }
         }
@@ -356,16 +335,10 @@ impl<P: EvictionPolicy> ServerState<P> {
         ttl: Option<Duration>,
         now: Instant,
     ) -> Result<Vec<Entry>, StateError> {
-        let expired = self.leases.sweep_key(&key, now);
-        if expired {
-            self.pending.remove(&key);
-            if let Some(adaptive) = &mut self.adaptive {
-                adaptive.clear_pending(&key);
-            }
-        }
+        self.expire_lease(&key, now);
         let active = self
             .leases
-            .active(&key, now)
+            .live(&key, now)
             .filter(|lease| lease.token == token)
             .cloned()
             .ok_or(LeaseError::InvalidToken)?;
@@ -385,21 +358,13 @@ impl<P: EvictionPolicy> ServerState<P> {
         Ok(evicted)
     }
     pub fn release(&mut self, key: &[u8], token: u64, now: Instant) -> Result<(), StateError> {
+        self.expire_lease(key, now);
         self.leases.release(key, token, now)?;
-        self.pending.remove(key);
-        if let Some(adaptive) = &mut self.adaptive {
-            adaptive.clear_pending(key);
-        }
+        self.clear_pending(key);
         Ok(())
     }
     pub fn status(&mut self, key: &[u8], now: Instant) -> LeaseStatus {
-        let expired = self.leases.sweep_key(key, now);
-        if expired {
-            self.pending.remove(key);
-            if let Some(adaptive) = &mut self.adaptive {
-                adaptive.clear_pending(key);
-            }
-        }
+        self.expire_lease(key, now);
         self.leases.status(key, now)
     }
     pub fn delete(&mut self, key: &[u8], now: Instant) -> bool {
@@ -426,11 +391,9 @@ impl<P: EvictionPolicy> ServerState<P> {
             .checked_add(Duration::from_secs(seconds as u64))
             .ok_or(StateError::InvalidTtl)?;
         let found = self.cache.set_expiration(key, now, deadline);
-        if found {
-            self.shadow.set_expiration(key, deadline, now);
-            if let Some(adaptive) = &mut self.adaptive {
-                adaptive.set_expiration(key, deadline);
-            }
+        self.shadow.set_expiration(key, deadline, now);
+        if let Some(adaptive) = &mut self.adaptive {
+            adaptive.set_expiration_at(key, deadline, now);
         }
         Ok(found)
     }
@@ -447,10 +410,8 @@ impl<P: EvictionPolicy> ServerState<P> {
     pub fn sweep_expired(&mut self, now: Instant) {
         self.cache.sweep_expired(now);
         self.shadow.sweep_expired(now);
-        for key in self.leases.sweep_expired(now) {
-            self.pending.remove(&key);
-        }
-        self.pending.retain(|_, pending| now < pending.expires_at);
+        self.leases.sweep_expired(now);
+        self.pending.sweep(now);
         if let Some(adaptive) = &mut self.adaptive {
             adaptive.sweep(now);
         }
